@@ -10,11 +10,15 @@ typedef long (*syscall_fn_t)(const struct pt_regs *);
 
 extern syscall_fn_t *ksu_syscall_table;
 
-/* aarch64 5.4: hooks are kprobes, the real syscall always runs afterwards */
-extern bool ksu_kprobe_mode;
-
 // Dispatcher slot number in syscall table
 extern int ksu_dispatcher_nr;
+
+/*
+ * Call the real syscall handler for @nr directly, bypassing both the patched
+ * table and the kernel CFI jump slot.  On arm64 5.4 this resolves
+ * __arm64_sys_execve / __arm64_sys_execveat through kallsyms at init.
+ */
+long ksu_call_orig_syscall(int nr, const struct pt_regs *regs);
 
 // Syscall hook handler type.
 // orig_nr: the original syscall number before redirection

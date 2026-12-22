@@ -29,5 +29,6 @@
 unsigned long phys_from_virt(unsigned long addr, int *err);
 int ksu_patch_text(void *dst, void *src, size_t len, int flags);
 void *scan_call_to(void *start, size_t size, void *target);
+void ksu_patch_memory_init(void);
 
 #endif

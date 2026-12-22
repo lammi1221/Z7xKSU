@@ -1,34 +1,36 @@
-/* kprobe based syscall interception for the RMX3361 5.4 vendor kernel.
+/* arm64 5.4 direct sys_call_table hooks.
  *
- * The original SukiSU design patches sys_call_table[] with fixmap + stop_machine
- * and redirects through the sys_enter tracepoint. Neither works here:
- *   - init_mm / __set_fixmap / __flush_dcache_area / sys_call_table are not
- *     exported, so kernel text and rodata cannot be written at all;
- *   - __tracepoint_sys_enter is not exported either.
- * kprobes are exported and resolve symbols internally, so we probe the syscall
- * wrappers directly and let the real syscall continue afterwards.
+ * The Z7x vendor kernel cannot be hooked through kprobes for sucompat (the
+ * kprobe pre_handler path hard-resets the box).  Instead we go back to the
+ * classic approach used by the Z5/Z7 5.4 ports: snapshot the live table, and
+ * overwrite each entry with a per-number wrapper that takes the syscall
+ * handler prototype directly.
  *
- * ksu_syscall_table[] therefore points at a table of no-op stubs: the existing
- * handlers all end with "return ksu_syscall_table[orig_nr](regs);" and in
- * kprobe mode that simply means "let the outer syscall run".
+ * The original table is kept in ksu_syscall_table so handlers can call the
+ * unhooked handler.  Real __arm64_sys_execve / __arm64_sys_execveat entry
+ * points are resolved through kallsyms at init; sucompat calls those directly
+ * (via a raw asm blr) because the table entries are CFI jump slots.
  */
 #ifdef __aarch64__
 
 #include "../syscall_hook.h"
+#include "../patch_memory.h"
 
-#include <linux/kprobes.h>
+#include <linux/compiler.h>
+#include <linux/compiler_types.h>
 #include <linux/mutex.h>
 #include <linux/string.h>
-#include <linux/uaccess.h>
+#include <asm/syscall.h>
+#include <asm/unistd.h>
 
 #include "arch.h"
-#include "hook/setuid_hook.h"
-#include "policy/allowlist.h"
+#include "infra/kcall.h"
+#include "infra/symbol_resolver.h"
 #include "klog.h" // IWYU pragma: keep
 
 static ksu_syscall_hook_fn ksu_hooks[__NR_syscalls];
 
-/* no-op "original" syscall */
+/* no-op "original" syscall, used until sys_call_table is resolved */
 static long ksu_nop_syscall(const struct pt_regs *regs)
 {
     (void)regs;
@@ -36,10 +38,29 @@ static long ksu_nop_syscall(const struct pt_regs *regs)
 }
 
 static syscall_fn_t ksu_nop_table[__NR_syscalls];
+
+/* Snapshot of the unmodified table.  Handlers call these, not the live table,
+ * otherwise a hook on __NR_execve would call itself. */
+static syscall_fn_t ksu_orig_table[__NR_syscalls];
+
 syscall_fn_t *ksu_syscall_table = ksu_nop_table;
 int ksu_dispatcher_nr = -1;
 
-bool ksu_kprobe_mode = true;
+/* Live sys_call_table[] pointer, obtained through kallsyms at init. */
+static syscall_fn_t *ksu_live_table;
+
+/* Real (non-CFI-jump-slot) entry points resolved through kallsyms. */
+static unsigned long ksu_direct_syscalls[__NR_syscalls];
+
+/* Hooked entries, so module unload can restore them. */
+struct ksu_hook_entry {
+    int nr;
+    syscall_fn_t orig;
+};
+
+static DEFINE_MUTEX(ksu_hooked_lock);
+static struct ksu_hook_entry ksu_hooked[16];
+static int ksu_hooked_count;
 
 int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
 {
@@ -48,7 +69,7 @@ int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
     if (READ_ONCE(ksu_hooks[nr]))
         return -EEXIST;
     WRITE_ONCE(ksu_hooks[nr], fn);
-    pr_info("kprobe hook: registered nr=%d\n", nr);
+    pr_info("syscall hook: registered nr=%d\n", nr);
     return 0;
 }
 
@@ -66,153 +87,175 @@ bool ksu_has_syscall_hook(int nr)
     return READ_ONCE(ksu_hooks[nr]) != NULL;
 }
 
-/* ------------------------------------------------------------------ probes */
+/* ------------------------------------------------------------------ table */
 
-struct ksu_kprobe_slot {
-    struct kprobe kp;
-    int nr;
-};
-
-static int ksu_kp_pre(struct kprobe *p, struct pt_regs *regs)
+static int ksu_patch_table_entry(int nr, syscall_fn_t fn)
 {
-    struct ksu_kprobe_slot *s = container_of(p, struct ksu_kprobe_slot, kp);
-    ksu_syscall_hook_fn fn = READ_ONCE(ksu_hooks[s->nr]);
-    struct pt_regs *real;
+    syscall_fn_t value = fn;
 
-    if (!fn)
-        return 0;
+    if (!ksu_live_table || nr < 0 || nr >= __NR_syscalls)
+        return -EINVAL;
 
-    /*
-     * A kprobe on __arm64_sys_xxx() sees the *wrapper's* arguments: x0 holds
-     * the struct pt_regs * of the user context, not the syscall's own first
-     * argument. Passing the kprobe regs straight to the handler made
-     * strncpy_from_user() read a kernel pointer and fail with -EFAULT.
-     */
-    real = PT_REAL_REGS(regs);
-    if ((unsigned long)real < 0xffff000000000000UL)
-        return 0;
-    if ((s32)real->syscallno != s->nr)
-        return 0;
-
-    /*
-     * stat/access are among the hottest syscalls in the system. Only walk the
-     * user path for uids we actually care about (root, manager, granted apps),
-     * otherwise every stat() in every process pays for a strncpy_from_user.
-     */
-    if (s->nr == __NR_newfstatat || s->nr == __NR_faccessat || s->nr == __NR_statx) {
-        if (!ksu_is_uid_granted_root(current_uid().val))
-            return 0;
-    }
-
-    fn(s->nr, real);
-
-    /* never skip the real syscall: the handler only rewrites arguments */
-    return 0;
+    return ksu_patch_text(&ksu_live_table[nr], &value, sizeof(value),
+                          KSU_PATCH_TEXT_FLUSH_DCACHE);
 }
 
-static int ksu_kp_pre(struct kprobe *p, struct pt_regs *regs);
-
-#define KSU_KP(NAME, NR)                                                                                               \
-    { .kp = { .symbol_name = NAME, .pre_handler = ksu_kp_pre }, .nr = NR }
-
-static struct ksu_kprobe_slot ksu_kps[] = {
-    KSU_KP("__arm64_sys_execve", __NR_execve),
-    KSU_KP("__arm64_sys_execveat", __NR_execveat),
-    KSU_KP("__arm64_sys_newfstatat", __NR_newfstatat),
-    KSU_KP("__arm64_sys_faccessat", __NR_faccessat),
-    KSU_KP("__arm64_sys_statx", __NR_statx),
-};
-
-static bool ksu_kp_registered[ARRAY_SIZE(ksu_kps)];
-
-/* setresuid needs the result of the syscall, so it is a kretprobe. */
-struct ksu_setresuid_data {
-    uid_t old_uid;
-};
-
-static int ksu_setresuid_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct ksu_setresuid_data *d = (void *)ri->data;
-
-    (void)regs;
-    d->old_uid = current_uid().val;
-    return 0;
-}
-
-static int ksu_setresuid_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct ksu_setresuid_data *d = (void *)ri->data;
-    long ret = (long)regs->regs[0];
-
-    if (ret < 0)
-        return 0;
-
-    if (ksu_has_syscall_hook(__NR_setresuid))
-        ksu_handle_setresuid(d->old_uid, current_uid().val);
-
-    return 0;
-}
-
-static struct kretprobe ksu_setresuid_rp = {
-    .kp.symbol_name = "__arm64_sys_setresuid",
-    .entry_handler = ksu_setresuid_entry,
-    .handler = ksu_setresuid_ret,
-    .data_size = sizeof(struct ksu_setresuid_data),
-    .maxactive = 0,
-};
-
-/* The direct sys_call_table patching API cannot work here (no text write). */
 void ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
 {
-    (void)nr;
-    (void)fn;
+    syscall_fn_t orig;
+    int i;
+    bool found = false;
+
+    if (!ksu_live_table || nr < 0 || nr >= __NR_syscalls) {
+        pr_warn("syscall table hook: invalid nr=%d\n", nr);
+        if (old)
+            *old = NULL;
+        return;
+    }
+
+    mutex_lock(&ksu_hooked_lock);
+
+    orig = READ_ONCE(ksu_live_table[nr]);
     if (old)
-        *old = NULL;
-    pr_info("kprobe hook: syscall_table_hook(%d) unsupported, ignored\n", nr);
+        *old = orig;
+
+    for (i = 0; i < ksu_hooked_count; i++) {
+        if (ksu_hooked[i].nr == nr) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (ksu_hooked_count < ARRAY_SIZE(ksu_hooked)) {
+            ksu_hooked[ksu_hooked_count].nr = nr;
+            ksu_hooked[ksu_hooked_count].orig = orig;
+            ksu_hooked_count++;
+        } else {
+            pr_warn("syscall table hook: tracking table full, nr=%d not restorable\n", nr);
+        }
+    }
+
+    if (ksu_patch_table_entry(nr, fn))
+        pr_err("syscall table hook: patch nr=%d failed\n", nr);
+
+    mutex_unlock(&ksu_hooked_lock);
 }
 
 void ksu_syscall_table_unhook(int nr)
 {
-    (void)nr;
+    int i;
+
+    if (!ksu_live_table || nr < 0 || nr >= __NR_syscalls)
+        return;
+
+    mutex_lock(&ksu_hooked_lock);
+
+    for (i = 0; i < ksu_hooked_count; i++) {
+        if (ksu_hooked[i].nr == nr) {
+            ksu_patch_table_entry(nr, ksu_hooked[i].orig);
+            ksu_hooked[i] = ksu_hooked[--ksu_hooked_count];
+            mutex_unlock(&ksu_hooked_lock);
+            return;
+        }
+    }
+
+    mutex_unlock(&ksu_hooked_lock);
 }
+
+/* Call the real handler for @nr, bypassing the live table. */
+long ksu_call_orig_syscall(int nr, const struct pt_regs *regs)
+{
+    unsigned long fn;
+
+    if (nr < 0 || nr >= __NR_syscalls)
+        return -EINVAL;
+
+    fn = READ_ONCE(ksu_direct_syscalls[nr]);
+    if (!fn && ksu_syscall_table)
+        fn = (unsigned long)READ_ONCE(ksu_syscall_table[nr]);
+    if (!fn)
+        return -ENOSYS;
+
+    /* Raw blr: the resolved entry is not a CFI jump slot. */
+    return (long)ksu_kcall((void *)fn, (unsigned long)regs, 0, 0, 0, 0);
+}
+
+/* ------------------------------------------------------------------ wrappers */
+
+#define KSU_TABLE_HOOK(NR, NAME)                                                                      \
+    static long __nocfi ksu_table_hook_##NAME(const struct pt_regs *regs)                             \
+    {                                                                                                 \
+        ksu_syscall_hook_fn fn = READ_ONCE(ksu_hooks[NR]);                                            \
+        if (likely(fn))                                                                               \
+            return fn(NR, regs);                                                                      \
+        return ksu_call_orig_syscall(NR, regs);                                                       \
+    }
+
+KSU_TABLE_HOOK(__NR_execve, execve)
+KSU_TABLE_HOOK(__NR_execveat, execveat)
+KSU_TABLE_HOOK(__NR_newfstatat, newfstatat)
+KSU_TABLE_HOOK(__NR_faccessat, faccessat)
+KSU_TABLE_HOOK(__NR_statx, statx)
+KSU_TABLE_HOOK(__NR_setresuid, setresuid)
 
 void __init ksu_syscall_hook_init(void)
 {
+    static const int nrs[] = {
+        __NR_execve, __NR_execveat, __NR_newfstatat,
+        __NR_faccessat, __NR_statx, __NR_setresuid,
+    };
+    static const syscall_fn_t wrappers[] = {
+        ksu_table_hook_execve, ksu_table_hook_execveat, ksu_table_hook_newfstatat,
+        ksu_table_hook_faccessat, ksu_table_hook_statx, ksu_table_hook_setresuid,
+    };
+    unsigned long table_addr;
     unsigned long i;
-    int ret;
 
     for (i = 0; i < ARRAY_SIZE(ksu_nop_table); i++)
         ksu_nop_table[i] = ksu_nop_syscall;
 
-    for (i = 0; i < ARRAY_SIZE(ksu_kps); i++) {
-        ret = register_kprobe(&ksu_kps[i].kp);
-        pr_info("kprobe hook: %s -> %d (addr %px)\n", ksu_kps[i].kp.symbol_name, ret,
-                (void *)ksu_kps[i].kp.addr);
-        if (ret)
-            memset(&ksu_kps[i].kp, 0, sizeof(ksu_kps[i].kp));
-        else
-            ksu_kp_registered[i] = true;
+    ksu_patch_memory_init();
+
+    table_addr = ksu_lookup_kln("sys_call_table");
+    pr_info("syscall hook: sys_call_table=%px\n", (void *)table_addr);
+    if (!table_addr) {
+        pr_err("syscall hook: cannot resolve sys_call_table, hooks disabled\n");
+        return;
     }
 
-    ret = register_kretprobe(&ksu_setresuid_rp);
-    pr_info("kretprobe hook: setresuid -> %d\n", ret);
-    if (ret)
-        memset(&ksu_setresuid_rp, 0, sizeof(ksu_setresuid_rp));
+    ksu_live_table = (syscall_fn_t *)table_addr;
+    memcpy(ksu_orig_table, ksu_live_table, sizeof(ksu_orig_table));
+    ksu_syscall_table = ksu_orig_table;
+
+    ksu_direct_syscalls[__NR_execve] = ksu_lookup_kln("__arm64_sys_execve");
+    ksu_direct_syscalls[__NR_execveat] = ksu_lookup_kln("__arm64_sys_execveat");
+    pr_info("syscall hook: real execve=%px execveat=%px\n",
+            (void *)ksu_direct_syscalls[__NR_execve],
+            (void *)ksu_direct_syscalls[__NR_execveat]);
+
+    for (i = 0; i < ARRAY_SIZE(nrs); i++)
+        ksu_syscall_table_hook(nrs[i], wrappers[i], NULL);
+
+    pr_info("syscall hook: direct sys_call_table hooks installed\n");
 }
 
 void __exit ksu_syscall_hook_exit(void)
 {
-    unsigned long i;
+    int i;
 
-    for (i = 0; i < ARRAY_SIZE(ksu_kps); i++) {
-        if (!ksu_kp_registered[i])
-            continue;
-        unregister_kprobe(&ksu_kps[i].kp);
-        ksu_kp_registered[i] = false;
-    }
+    if (!ksu_live_table)
+        goto clear;
 
-    if (ksu_setresuid_rp.kp.addr)
-        unregister_kretprobe(&ksu_setresuid_rp);
+    mutex_lock(&ksu_hooked_lock);
+    for (i = 0; i < ksu_hooked_count; i++)
+        ksu_patch_table_entry(ksu_hooked[i].nr, ksu_hooked[i].orig);
+    ksu_hooked_count = 0;
+    mutex_unlock(&ksu_hooked_lock);
+
+clear:
+    memset(ksu_hooks, 0, sizeof(ksu_hooks));
+    ksu_dispatcher_nr = -1;
+    pr_info("syscall hook: direct syscall-table hooks restored\n");
 }
 
 #endif
