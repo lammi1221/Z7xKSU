@@ -99,6 +99,8 @@ make -C "$KERNEL_DIR" \
   OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
   CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- \
   O="$OUT" M="$ROOT/testmod" modules -j"$(nproc)"
+cp "$ROOT/testmod/tst.ko" "$ROOT/tst_ver.ko"
+llvm-strip --strip-debug "$ROOT/tst_ver.ko" || true
 cp "$ROOT/testmod/tst.ko" "$ROOT/tst.ko"
 python3 "$ROOT/empty_versions.py" "$ROOT/tst.ko" || true
 llvm-strip --strip-debug "$ROOT/tst.ko" || true

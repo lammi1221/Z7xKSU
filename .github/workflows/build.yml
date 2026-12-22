@@ -90,5 +90,6 @@ jobs:
           path: |
             ksu/kernelsu.ko
             tst.ko
+            tst_ver.ko
             undef.txt
           if-no-files-found: warn
