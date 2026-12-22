@@ -24,14 +24,23 @@ MAKE_ARGS=(
   OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
 )
 
-echo "== [1/6] 生成配置（vivo 官方 defconfig）"
+echo "== [1/6] 生成配置"
 cd "$KERNEL_DIR"
 
 # 源码包是 5.4.210，真机是 5.4.281：把 SUBLEVEL 改掉，vermagic 才能对上
 sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 281/' Makefile
 grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
 
-make "${MAKE_ARGS[@]}" vendor/holi-qgki-debug_defconfig
+# 优先用真机 /proc/config.gz（user 版内核，无 lockdep），
+# 否则退回 vivo 的 debug defconfig（会多出 LOCKDEP 等，符号与真机对不上）
+if [ -f "$ROOT/z7x.config" ]; then
+  echo "-- 使用真机 config"
+  cp "$ROOT/z7x.config" "$OUT/.config"
+  make "${MAKE_ARGS[@]}" olddefconfig
+else
+  echo "-- 使用 holi-qgki-debug_defconfig"
+  make "${MAKE_ARGS[@]}" vendor/holi-qgki-debug_defconfig
+fi
 
 echo "== [2/6] 伪造 vermagic + 打开 CONFIG_KSU=m"
 scripts/config --file "$OUT/.config" \
