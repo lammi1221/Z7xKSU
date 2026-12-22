@@ -33,12 +33,14 @@ jobs:
 
       # 工具链约 1 GB，缓存后每次省 3~5 分钟
       - name: 缓存工具链
+        id: tc-cache
         uses: actions/cache@v4
         with:
           path: toolchain
           key: tc-clang-r383902b-gcc49-x86glibc48-v1
 
       - name: 拉取工具链
+        if: steps.tc-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p toolchain
           if [ ! -x toolchain/clang-r383902b/bin/clang ]; then
@@ -59,6 +61,16 @@ jobs:
               toolchain/x86_64-linux-glibc2.17-4.8
           fi
           toolchain/clang-r383902b/bin/clang --version | head -1
+
+      # actions/cache 默认只在 job 成功时才落盘，这里显式保存，
+      # 这样即使编译失败，下次也不用重新 clone 1 GB 工具链
+      - name: 保存工具链缓存
+        if: always() && steps.tc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: toolchain
+          key: tc-clang-r383902b-gcc49-x86glibc48-v1
 
       # 内核配置/头文件准备结果缓存，配置不变时直接复用
       - name: 缓存内核 out

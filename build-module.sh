@@ -47,6 +47,12 @@ grep -E '^CONFIG_(CFI_CLANG|CFI_CLANG_SHADOW|SHADOW_CALL_STACK|LTO_CLANG|THINLTO
 
 make "${MAKE_ARGS[@]}" modules_prepare -j"$(nproc)"
 
+# modules_prepare 不生成 SELinux 的 flask.h / av_permissions.h，单独补上
+echo "-- 生成 SELinux 头文件"
+make "${MAKE_ARGS[@]}" security/selinux/flask.h security/selinux/av_permissions.h \
+  -j"$(nproc)" || true
+ls -l "$OUT/security/selinux/"*.h 2>/dev/null | head -5 || true
+
 echo "== [3/6] KERNELRELEASE = $(make O="$OUT" --no-print-directory -s kernelrelease)"
 test "$(make O="$OUT" --no-print-directory -s kernelrelease)" = "$KREL" \
   || { echo "vermagic 版本不匹配，停止"; exit 3; }
