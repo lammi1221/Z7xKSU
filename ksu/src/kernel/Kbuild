@@ -98,6 +98,8 @@ endif
 endif
 
 ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include
+# uapi/ headers live one level above kernel/ (symlink was flattened on copy)
+ccflags-y += -I$(KSU_KERNEL_DIR)/..
 ccflags-y += -include $(KSU_KERNEL_DIR)/include/compat54.h
 
 # preinit runner: a static nolibc binary embedded into kernelsu, see preinit/.
