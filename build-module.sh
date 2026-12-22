@@ -1,0 +1,62 @@
+#!/bin/bash
+# 在 CI 里构建 kernelsu.ko（5.4.210 holi 底座 + 伪造 vermagic）
+# 目录假设：
+#   $PWD/kernel     vivo 内核树
+#   $PWD/ksu        本 KSU 模块源码（sukisu kernel/ 的内容）
+#   $PWD/toolchain  clang-r383902b / aarch64-linux-android-4.9 / x86_64-linux-glibc2.17-4.8
+set -euo pipefail
+
+ROOT=${ROOT:-$PWD}
+KERNEL_DIR=${KERNEL_DIR:-$ROOT/kernel}
+KSU_DIR=${KSU_DIR:-$ROOT/ksu}
+OUT=${OUT:-$ROOT/out}
+TC=${TC:-$ROOT/toolchain}
+KREL="5.4.281-qgki-g7c719d840c5e"
+
+export PATH="$TC/clang-r383902b/bin:$TC/aarch64-linux-android-4.9/bin:$TC/x86_64-linux-glibc2.17-4.8/bin:$PATH"
+export LC_ALL=C
+
+MAKE_ARGS=(
+  O="$OUT" ARCH=arm64
+  CROSS_COMPILE=aarch64-linux-gnu-
+  CLANG_TRIPLE=aarch64-linux-gnu-
+  CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+  OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+)
+
+echo "== [1/6] 生成配置（vivo 官方 defconfig）"
+cd "$KERNEL_DIR"
+make "${MAKE_ARGS[@]}" vendor/holi-qgki-debug_defconfig
+
+echo "== [2/6] 伪造 vermagic + 打开 CONFIG_KSU=m"
+scripts/config --file "$OUT/.config" \
+  -d LOCALVERSION_AUTO \
+  --set-str LOCALVERSION "-qgki-g7c719d840c5e" \
+  -e MODULES
+grep -q '^CONFIG_KSU=' "$OUT/.config" || echo 'CONFIG_KSU=m' >> "$OUT/.config"
+
+make "${MAKE_ARGS[@]}" olddefconfig
+make "${MAKE_ARGS[@]}" modules_prepare -j"$(nproc)"
+
+echo "== [3/6] KERNELRELEASE = $(make O="$OUT" --no-print-directory -s kernelrelease)"
+test "$(make O="$OUT" --no-print-directory -s kernelrelease)" = "$KREL" \
+  || { echo "vermagic 版本不匹配，停止"; exit 3; }
+
+echo "== [4/6] 编译模块"
+cd "$KSU_DIR"
+make -C "$KERNEL_DIR" O="$OUT" M="$PWD" src="$PWD" \
+  "${MAKE_ARGS[@]:1}" CONFIG_KSU=m KSU54_KSU_VERSION=32767 \
+  modules -j"$(nproc)"
+
+echo "== [5/6] 清 __versions + strip"
+KO="$KSU_DIR/kernelsu.ko"
+[ -f "$KO" ] || { echo "没有产出 kernelsu.ko"; exit 4; }
+python3 "$ROOT/empty_versions.py" "$KO"
+llvm-strip --strip-debug "$KO" || true
+
+echo "== [6/6] 校验"
+strings "$KO" | grep '^vermagic=' || true
+echo "-- 未定义符号清单（设备端需全部可解析）"
+llvm-nm -u "$KO" | awk '{print $2}' | sort -u > "$ROOT/undef.txt"
+wc -l < "$ROOT/undef.txt"
+ls -l "$KO"

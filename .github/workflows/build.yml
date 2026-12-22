@@ -1,0 +1,63 @@
+name: build-kernelsu
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 内核源码不进仓库：默认从本仓库 v1 Release 下载 kernel-sm6375.tar.gz，
+      # 也可以用仓库变量 KERNEL_URL 覆盖成任意可公开下载的地址。
+      - name: 下载内核源码
+        run: |
+          URL="${{ vars.KERNEL_URL }}"
+          if [ -z "$URL" ]; then
+            URL="https://github.com/${{ github.repository }}/releases/download/v1/android_13.0_kernel_vivo_sm6375.tar.gz"
+          fi
+          echo "download: $URL"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/kernel.tar.gz "$URL"
+          mkdir -p kernel
+          tar -xzf /tmp/kernel.tar.gz -C kernel
+          test -f kernel/Makefile
+          head -6 kernel/Makefile
+
+      - name: 依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev flex bison bc \
+            libelf-dev python3 rsync cpio zstd lz4
+
+      - name: 拉取工具链（clang-r383902b 等）
+        run: |
+          mkdir -p toolchain
+          git clone --depth 1 -b android11-mainline-release \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            toolchain/clang-tmp
+          mv toolchain/clang-tmp/clang-r383902b toolchain/clang-r383902b
+          rm -rf toolchain/clang-tmp
+
+          git clone --depth 1 -b brillo-m9-release \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
+            toolchain/aarch64-linux-android-4.9
+
+          git clone --depth 1 -b android11-mainline-release \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8 \
+            toolchain/x86_64-linux-glibc2.17-4.8
+
+          toolchain/clang-r383902b/bin/clang --version
+
+      - name: 编译
+        run: bash build-module.sh
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernelsu-ko
+          path: |
+            ksu/kernelsu.ko
+            undef.txt
