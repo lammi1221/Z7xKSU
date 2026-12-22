@@ -16,9 +16,19 @@ KREL="5.4.281-qgki-g7c719d840c5e"
 export PATH="$TC/clang-r383902b/bin:$TC/aarch64-linux-android-4.9/bin:$TC/x86_64-linux-glibc2.17-4.8/bin:$PATH"
 export LC_ALL=C
 
+# 原项目用 aarch64-linux-gnu-，但 AOSP 那份工具链只提供 aarch64-linux-android-*，
+# 这里补一组别名，命令参数就能和原项目完全一致
+TCBIN="$TC/aarch64-linux-android-4.9/bin"
+if [ -d "$TCBIN" ]; then
+  for t in as ld objcopy ar nm strip; do
+    [ -e "$TCBIN/aarch64-linux-gnu-$t" ] || \
+      ln -sf "aarch64-linux-android-$t" "$TCBIN/aarch64-linux-gnu-$t" 2>/dev/null || true
+  done
+fi
+
 MAKE_ARGS=(
   O="$OUT" ARCH=arm64
-  CROSS_COMPILE=aarch64-linux-android-
+  CROSS_COMPILE=aarch64-linux-gnu-
   CLANG_TRIPLE=aarch64-linux-gnu-
   CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
   OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
@@ -76,9 +86,11 @@ test "$(make O="$OUT" --no-print-directory -s kernelrelease)" = "$KREL" \
 
 echo "== [4/6] 编译模块"
 cd "$KSU_DIR"
-make -C "$KERNEL_DIR" O="$OUT" M="$PWD" src="$PWD" \
-  "${MAKE_ARGS[@]:1}" CONFIG_KSU=m KSU54_KSU_VERSION=32767 \
-  modules -j"$(nproc)"
+make -C "$KERNEL_DIR" \
+  ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+  OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+  CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- \
+  O="$OUT" M="$PWD" CONFIG_KSU=m modules -j"$(nproc)"
 
 echo "== [5/6] 清 __versions + strip"
 KO="$KSU_DIR/kernelsu.ko"
