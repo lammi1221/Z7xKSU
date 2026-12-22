@@ -39,3 +39,4 @@ check-format:
 # Keep a new line here!! Because someone may append config
 
 ccflags-y += -include $(KSU_KERNEL_DIR)/include/ksu_compat54.h
+ccflags-y += -DKSU_54
