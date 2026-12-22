@@ -77,7 +77,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: out
-          key: kout-holi-qgki-debug-5.4.210-v1
+          key: kout-z7x-kheaders-5.4.281-v1
 
       - name: 编译
         run: bash build-module.sh

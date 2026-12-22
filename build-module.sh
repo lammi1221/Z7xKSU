@@ -37,6 +37,24 @@ MAKE_ARGS=(
 echo "== [1/6] 生成配置"
 cd "$KERNEL_DIR"
 
+# 用真机 /sys/kernel/kheaders.tar.xz 覆盖 include/。
+# vivo 5.4.281 给 rw_semaphore / mutex 加了 CONFIG_RSC_LOCK_BOOST 字段
+# （struct inode 的 i_rwsem 因此 +0x10，struct module 的 param_lock +0x10 并因
+# cacheline 对齐到 0x3c0），5.4.210 树没有这些东西，必须用真机头。
+KH="$ROOT/kheaders.tar.xz"
+if [ -f "$KH" ]; then
+  echo "-- 应用真机 kheaders: $KH"
+  KH_TMP="$(mktemp -d)"
+  tar -xJf "$KH" -C "$KH_TMP"
+  cp -a "$KH_TMP/include/." "$KERNEL_DIR/include/"
+  cp -a "$KH_TMP/arch/arm64/include/." "$KERNEL_DIR/arch/arm64/include/"
+  rm -rf "$KH_TMP"
+  echo "-- kheaders overlay done"
+else
+  echo "!! 缺少 $KH，无法用 5.4.281 真机头编译，停止"
+  exit 2
+fi
+
 # 源码包是 5.4.210，真机是 5.4.281：把 SUBLEVEL 改掉，vermagic 才能对上
 sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 281/' Makefile
 grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
