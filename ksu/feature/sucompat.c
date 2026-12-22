@@ -68,24 +68,36 @@ module_param_named(su_exec, ksu_su_exec, charp, 0);
 /*
  * Persistent sucompat step log.  The execve/faccessat/stat hooks run inside a
  * kprobe pre_handler (preemption disabled), so they must not do file I/O
- * themselves: record the step in memory and let a workqueue item append it
- * to /data/local/tmp/ksu_boot.log.  A watchdog reset gives the kworker on
- * another CPU plenty of time to flush the last step.
+ * themselves: record the step in a small ring in memory and let an unbound
+ * workqueue item append the new entries to /data/local/tmp/ksu_boot.log.
+ *
+ * The queue must be UNBOUND: with plain schedule_work() the worker is tied to
+ * the CPU whose syscall is stuck, so once that CPU stops scheduling the last
+ * steps never reach the file (observed: log ended at "path-stack-ok" while
+ * everything after it was lost).  An unbound worker runs on another CPU and
+ * still flushes the most recent steps during the watchdog window.
  */
-static const char *volatile suc_step;
+#define SUC_RING_SZ 64
+static const char *suc_ring[SUC_RING_SZ];
+static unsigned int suc_ring_prod;
+static unsigned int suc_ring_cons;
+static struct workqueue_struct *suc_wq;
 
 static void suc_work_fn(struct work_struct *w)
 {
-    const char *last = NULL;
+    unsigned int prod;
     const char *s;
 
     (void)w;
     for (;;) {
-        s = READ_ONCE(suc_step);
-        if (!s || s == last)
+        prod = READ_ONCE(suc_ring_prod);
+        if (suc_ring_cons == prod)
             break;
-        last = s;
-        ksu_markf("suc: %s", s);
+        smp_rmb();
+        s = READ_ONCE(suc_ring[suc_ring_cons % SUC_RING_SZ]);
+        suc_ring_cons++;
+        if (s)
+            ksu_markf("suc: %s", s);
     }
 }
 
@@ -93,8 +105,14 @@ static DECLARE_WORK(suc_work, suc_work_fn);
 
 #define SUC_STEP(x)                                                                                                    \
     do {                                                                                                               \
-        WRITE_ONCE(suc_step, (x));                                                                                     \
-        schedule_work(&suc_work);                                                                                      \
+        unsigned int __i = READ_ONCE(suc_ring_prod);                                                                   \
+        WRITE_ONCE(suc_ring[__i % SUC_RING_SZ], (x));                                                                  \
+        smp_wmb();                                                                                                     \
+        WRITE_ONCE(suc_ring_prod, __i + 1);                                                                            \
+        if (suc_wq)                                                                                                    \
+            queue_work(suc_wq, &suc_work);                                                                             \
+        else                                                                                                           \
+            schedule_work(&suc_work);                                                                                  \
     } while (0)
 
 /* Rewrite the "su" path to the target without allocating a user buffer:
@@ -447,6 +465,10 @@ void __init ksu_sucompat_init()
     ksu_ksud_present = true;
     ksu_mark("sucompat: ksud assumed");
 
+    suc_wq = alloc_workqueue("ksu_suc", WQ_UNBOUND, 1);
+    if (!suc_wq)
+        pr_warn("suc: alloc_workqueue failed\n");
+
     if (ksu_register_feature_handler(&su_compat_handler)) {
         pr_err("Failed to register su_compat feature handler\n");
     }
@@ -456,5 +478,9 @@ void __init ksu_sucompat_init()
 void __exit ksu_sucompat_exit()
 {
     cancel_work_sync(&suc_work);
+    if (suc_wq) {
+        destroy_workqueue(suc_wq);
+        suc_wq = NULL;
+    }
     ksu_unregister_feature_handler(KSU_FEATURE_SU_COMPAT);
 }
