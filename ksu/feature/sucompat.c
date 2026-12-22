@@ -16,6 +16,8 @@
 #include <linux/version.h>
 #include <linux/sched/task_stack.h>
 #include <linux/ptrace.h>
+#include <linux/compiler.h>
+#include <linux/workqueue.h>
 
 #include "arch.h"
 #include "policy/allowlist.h"
@@ -63,6 +65,38 @@ static const struct ksu_feature_handler su_compat_handler = {
 static char *ksu_su_exec = "/data/local/tmp/ksud";
 module_param_named(su_exec, ksu_su_exec, charp, 0);
 
+/*
+ * Persistent sucompat step log.  The execve/faccessat/stat hooks run inside a
+ * kprobe pre_handler (preemption disabled), so they must not do file I/O
+ * themselves: record the step in memory and let a workqueue item append it
+ * to /data/local/tmp/ksu_boot.log.  A watchdog reset gives the kworker on
+ * another CPU plenty of time to flush the last step.
+ */
+static const char *volatile suc_step;
+
+static void suc_work_fn(struct work_struct *w)
+{
+    const char *last = NULL;
+    const char *s;
+
+    (void)w;
+    for (;;) {
+        s = READ_ONCE(suc_step);
+        if (!s || s == last)
+            break;
+        last = s;
+        ksu_markf("suc: %s", s);
+    }
+}
+
+static DECLARE_WORK(suc_work, suc_work_fn);
+
+#define SUC_STEP(x)                                                                                                    \
+    do {                                                                                                               \
+        WRITE_ONCE(suc_step, (x));                                                                                     \
+        schedule_work(&suc_work);                                                                                      \
+    } while (0)
+
 /* Rewrite the "su" path to the target without allocating a user buffer:
  * when the lengths match we overwrite the caller's own string in place (that
  * page is mapped, we just read it). userspace_stack_buffer() writes below the
@@ -79,8 +113,10 @@ static void ksu_set_new_path(const struct pt_regs *regs, const char __user **fil
     /* 1) same length: the caller's own string is mapped for sure - just
      *    overwrite it. mksh may keep a read-only copy though, so verify. */
     if (strlen(path) + 1 == n) {
-        if (copy_to_user((void __user *)*filename_user, newpath, n) == 0)
+        if (copy_to_user((void __user *)*filename_user, newpath, n) == 0) {
+            SUC_STEP("path-inplace-ok");
             return;
+        }
     }
 
     /* 2) otherwise use the area just below the user stack pointer, but only
@@ -93,10 +129,12 @@ static void ksu_set_new_path(const struct pt_regs *regs, const char __user **fil
             continue;
         if (copy_to_user(p, newpath, n) == 0) {
             *filename_user = p;
+            SUC_STEP("path-stack-ok");
             return;
         }
     }
 
+    SUC_STEP("path-fail");
     pr_warn("ksu_set_new_path: no writable user buffer\n");
 }
 
@@ -112,14 +150,22 @@ static void ksu_esc_tw_func(struct callback_head *cb)
 {
     kfree(cb);
 
-    /* Only escalate if the exec actually landed on our target. */
-    if (strcmp(current->comm, "ksud") && strcmp(current->comm, "sh"))
-        return;
+    ksu_mark("suc: tw-enter");
 
-    if (escape_with_root_profile())
+    /* Only escalate if the exec actually landed on our target. */
+    if (strcmp(current->comm, "ksud") && strcmp(current->comm, "sh")) {
+        ksu_mark("suc: tw-skip-comm");
+        return;
+    }
+
+    ksu_mark("suc: tw-escape");
+    if (escape_with_root_profile()) {
+        ksu_mark("suc: tw-escape-fail");
         pr_err("deferred escape failed\n");
-    else
+    } else {
+        ksu_markf("suc: tw-escape-ok uid=%d", current_uid().val);
         pr_info("deferred escape ok: uid=%d\n", current_uid().val);
+    }
 }
 
 static bool ksu_schedule_escape(void)
@@ -179,6 +225,7 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
     strncpy_from_user_nofault(path, *filename_user, sizeof(path));
 
     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+        SUC_STEP("faccessat-su-match");
         old_cred = override_creds(ksu_cred);
         if (is_ksud_exists()) {
             pr_info("faccessat su->ksud!\n");
@@ -220,6 +267,7 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
     strncpy_from_user_nofault(path, *filename_user, sizeof(path));
 
     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+        SUC_STEP("stat-su-match");
         old_cred = override_creds(ksu_cred);
         if (is_ksud_exists()) {
             pr_info("newfstatat su->ksud!\n");
@@ -289,21 +337,29 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
         goto do_orig_execve;
     }
 
+    SUC_STEP("execve match");
     pr_info("sys_execve su found\n");
 
     if (ksu_kprobe_mode) {
         if (!is_ksud_exists()) {
+            SUC_STEP("ksud-missing");
             pr_info("kprobe sucompat: ksud missing\n");
             goto do_orig_execve;
         }
 
+        SUC_STEP("sched-enter");
         if (!ksu_schedule_escape()) {
+            SUC_STEP("sched-fail");
             pr_err("kprobe sucompat: cannot queue escape\n");
             goto do_orig_execve;
         }
 
+        SUC_STEP("sched-ok");
+        SUC_STEP("path-enter");
         ksu_set_new_path(regs, filename_user, path, ksu_su_exec);
+        SUC_STEP("path-done");
         pr_info("kprobe sucompat: su -> %s, escape queued\n", ksu_su_exec);
+        SUC_STEP("exec-rewrite-return");
         return 0;
     }
 
@@ -399,5 +455,6 @@ void __init ksu_sucompat_init()
 
 void __exit ksu_sucompat_exit()
 {
+    cancel_work_sync(&suc_work);
     ksu_unregister_feature_handler(KSU_FEATURE_SU_COMPAT);
 }
