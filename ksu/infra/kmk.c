@@ -15,12 +15,12 @@
 
 #define KSU_MARK_PATH "/data/local/tmp/ksu_boot.log"
 
-void ksu_mark(const char *msg)
+void __nocfi ksu_mark(const char *msg)
 {
     static struct file *(*p_filp_open)(const char *, int, umode_t);
     static ssize_t (*p_kernel_write)(struct file *, const void *, size_t, loff_t *);
     static int (*p_filp_close)(struct file *, fl_owner_t);
-    static int (*p_vfs_fsync)(struct file *, int, int);
+    static int (*p_vfs_fsync)(struct file *, int);
     struct file *f;
     loff_t pos = 0;
 
@@ -42,7 +42,7 @@ void ksu_mark(const char *msg)
     p_kernel_write(f, "\n", 1, &pos);
 
     if (p_vfs_fsync)
-        p_vfs_fsync(f, 0, 1);
+        p_vfs_fsync(f, 0);
     if (p_filp_close)
         p_filp_close(f, NULL);
 }
