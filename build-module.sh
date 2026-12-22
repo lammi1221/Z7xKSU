@@ -47,11 +47,19 @@ grep -E '^CONFIG_(CFI_CLANG|CFI_CLANG_SHADOW|SHADOW_CALL_STACK|LTO_CLANG|THINLTO
 
 make "${MAKE_ARGS[@]}" modules_prepare -j"$(nproc)"
 
-# modules_prepare 不生成 SELinux 的 flask.h / av_permissions.h，单独补上
+# modules_prepare 不生成 SELinux 的 flask.h / av_permissions.h。
+# KSU 里 objsec.h 用 #include "flask.h" 找同目录，所以必须生成到源码目录。
 echo "-- 生成 SELinux 头文件"
-make "${MAKE_ARGS[@]}" security/selinux/flask.h security/selinux/av_permissions.h \
-  -j"$(nproc)" || true
-ls -l "$OUT/security/selinux/"*.h 2>/dev/null | head -5 || true
+make "${MAKE_ARGS[@]}" scripts/selinux/genheaders -j"$(nproc)" || true
+GEN="$OUT/scripts/selinux/genheaders/genheaders"
+[ -x "$GEN" ] || GEN="$KERNEL_DIR/scripts/selinux/genheaders/genheaders"
+if [ -x "$GEN" ]; then
+  "$GEN" "$KERNEL_DIR/security/selinux/include/flask.h" \
+         "$KERNEL_DIR/security/selinux/include/av_permissions.h"
+  ls -l "$KERNEL_DIR/security/selinux/include/"*.h | head -5
+else
+  echo "genheaders 未生成，SELinux 相关源码可能编不过"
+fi
 
 echo "== [3/6] KERNELRELEASE = $(make O="$OUT" --no-print-directory -s kernelrelease)"
 test "$(make O="$OUT" --no-print-directory -s kernelrelease)" = "$KREL" \
