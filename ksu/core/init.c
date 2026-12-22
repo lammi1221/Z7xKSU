@@ -242,15 +242,20 @@ int __init kernelsu_init(void)
 
         KSU_STEP("late: allowlist");
         ksu_allowlist_init();
+        KSU_STEP("late: allowlist init done");
         ksu_load_allow_list();
+        KSU_STEP("late: allowlist loaded");
         ksu_dynamic_manager_load();
+        KSU_STEP("late: dynamic manager done");
 
         if (!ksu_safe_mode) {
             ksu_syscall_hook_manager_init();
+            KSU_STEP("late: hook manager done");
             ksu_hooks_inited = true;
         }
 
         ksu_throne_tracker_init();
+        KSU_STEP("late: throne done");
         KSU_STEP("late: observer_init");
         ksu_observer_init();
         if (!ksu_noextra) {

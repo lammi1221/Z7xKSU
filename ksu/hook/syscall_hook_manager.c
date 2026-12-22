@@ -12,6 +12,7 @@
 #include <linux/compat.h>
 
 #include "arch.h"
+#include "infra/kmk.h"
 #include "klog.h" // IWYU pragma: keep
 #include "hook/syscall_hook_manager.h"
 #include "hook/tp_marker.h"
@@ -129,10 +130,12 @@ void __init ksu_syscall_hook_manager_init(void)
 {
     int ret;
     pr_info("hook_manager: ksu_hook_manager_init called\n");
+    ksu_mark("hm: enter");
 
 #ifdef CONFIG_KRETPROBES
     syscall_regfunc_rp = init_kretprobe("syscall_regfunc", syscall_regfunc_handler);
     syscall_unregfunc_rp = init_kretprobe("syscall_unregfunc", syscall_unregfunc_handler);
+    ksu_mark("hm: kretprobes done");
 #endif
 
     // Register syscall hooks via dispatcher
@@ -155,8 +158,11 @@ void __init ksu_syscall_hook_manager_init(void)
     }
 #endif
 
+    ksu_mark("hm: hooks registered");
     ksu_setuid_hook_init();
+    ksu_mark("hm: setuid done");
     ksu_sucompat_init();
+    ksu_mark("hm: sucompat done");
 }
 
 void __exit ksu_syscall_hook_manager_exit(void)

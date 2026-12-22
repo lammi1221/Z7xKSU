@@ -26,6 +26,7 @@
 #include "policy/allowlist.h"
 #include "policy/feature.h"
 #include "runtime/ksud_boot.h"
+#include "infra/kmk.h"
 #include "klog.h" // IWYU pragma: keep
 
 /*
@@ -529,8 +530,10 @@ static int ksu_mount_hide_enable(void)
     int ret;
 
     pr_info("mount_hide: init mount hide\n");
+    ksu_mark("mh: enable enter");
 
     ret = ksu_lookup_kernel_symbols(names, addrs, ARRAY_SIZE(names));
+    ksu_mark("mh: lookup done");
     if (ret < 0) {
         pr_err("mount_hide: symbol lookup failed: %d\n", ret);
         return ret;
@@ -554,8 +557,10 @@ static int ksu_mount_hide_enable(void)
         return -ENOSYS;
     }
 
+    ksu_mark("mh: patching");
     ret = ksu_patch_open(ops_mounts, ksu_mounts_open, &ksu_mounts_open_slot, &ksu_orig_mounts_open,
                          "proc_mounts_operations");
+    ksu_mark("mh: patched mounts");
     if (ret)
         goto fail;
     ret = ksu_patch_open(ops_mountinfo, ksu_mountinfo_open, &ksu_mountinfo_open_slot, &ksu_orig_mountinfo_open,
@@ -568,6 +573,7 @@ static int ksu_mount_hide_enable(void)
         goto fail;
 
     pr_info("mount_hide: enabled (3/3 files hooked)\n");
+    ksu_mark("mh: enabled");
     return 0;
 
 fail:
@@ -623,8 +629,10 @@ static const struct ksu_feature_handler mount_hide_handler = {
 
 void __init ksu_mount_hide_init(void)
 {
+    ksu_mark("mh: init enter");
     if (ksu_register_feature_handler(&mount_hide_handler))
         pr_err("Failed to register mount_hide feature handler\n");
+    ksu_mark("mh: feature registered");
 
     /* default enabled: install the hooks up front */
     mutex_lock(&ksu_mount_hide_mutex);
@@ -633,6 +641,7 @@ void __init ksu_mount_hide_init(void)
             ksu_mount_hide_running = true;
     }
     mutex_unlock(&ksu_mount_hide_mutex);
+    ksu_mark("mh: init done");
 }
 
 /*

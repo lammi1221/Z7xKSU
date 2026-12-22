@@ -54,8 +54,11 @@ int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
 
 void __init ksu_setuid_hook_init(void)
 {
+    ksu_mark("setuid: enter");
     ksu_kernel_umount_init();
+    ksu_mark("setuid: kernel_umount done");
     ksu_mount_hide_init();
+    ksu_mark("setuid: mount_hide done");
 }
 
 void __exit ksu_setuid_hook_exit(void)

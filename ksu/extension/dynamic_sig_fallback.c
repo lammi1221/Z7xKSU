@@ -32,6 +32,7 @@
 #include <linux/types.h>
 #include <linux/version.h>
 
+#include "infra/kmk.h"
 #include "klog.h" // IWYU pragma: keep
 #include "util.h"
 #include "uapi/app_profile.h"
@@ -251,7 +252,9 @@ bool ksu_sig_fallback_registered(void)
 
 void __init ksu_sig_fallback_init(void)
 {
+    ksu_mark("sigfb: enter");
     ksu_sig_fallback_register(fb_crown_by_signature);
+    ksu_mark("sigfb: done");
 }
 
 void __exit ksu_sig_fallback_exit(void)

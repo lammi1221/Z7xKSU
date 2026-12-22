@@ -20,6 +20,7 @@
 #include "arch.h"
 #include "policy/allowlist.h"
 #include "policy/feature.h"
+#include "infra/kmk.h"
 #include "klog.h" // IWYU pragma: keep
 #include "runtime/ksud.h"
 #include "feature/sucompat.h"
@@ -380,6 +381,7 @@ long ksu_handle_execveat_sucompat(const char __user **filename_user, int orig_nr
 // sucompat: permitted process can execute 'su' to gain root access.
 void __init ksu_sucompat_init()
 {
+    ksu_mark("sucompat: enter");
     /* One kern_path() here (process context), never inside a probe. */
     {
         struct path p;
@@ -389,10 +391,12 @@ void __init ksu_sucompat_init()
         }
         pr_info("sucompat: ksud present = %d\n", ksu_ksud_present);
     }
+    ksu_mark("sucompat: kern_path done");
 
     if (ksu_register_feature_handler(&su_compat_handler)) {
         pr_err("Failed to register su_compat feature handler\n");
     }
+    ksu_mark("sucompat: done");
 }
 
 void __exit ksu_sucompat_exit()
