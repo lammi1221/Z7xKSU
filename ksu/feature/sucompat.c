@@ -382,16 +382,14 @@ long ksu_handle_execveat_sucompat(const char __user **filename_user, int orig_nr
 void __init ksu_sucompat_init()
 {
     ksu_mark("sucompat: enter");
-    /* One kern_path() here (process context), never inside a probe. */
-    {
-        struct path p;
-        if (kern_path(ksu_su_exec, 0, &p) == 0) {
-            ksu_ksud_present = true;
-            path_put(&p);
-        }
-        pr_info("sucompat: ksud present = %d\n", ksu_ksud_present);
-    }
-    ksu_mark("sucompat: kern_path done");
+    /*
+     * On this vendor kernel the kernel-side path lookup (kern_path) from
+     * module init reset the phone right after this marker. ksud is always
+     * pushed next to the module, so assume it is present and skip the lookup
+     * entirely; the feature handler registration below is all that is needed.
+     */
+    ksu_ksud_present = true;
+    ksu_mark("sucompat: ksud assumed");
 
     if (ksu_register_feature_handler(&su_compat_handler)) {
         pr_err("Failed to register su_compat feature handler\n");
