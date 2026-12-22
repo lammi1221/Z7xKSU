@@ -1,3 +1,5 @@
+#include <linux/string.h>
+#include <linux/moduleparam.h>
 #include "linux/file.h"
 #include "linux/fcntl.h"
 #include "linux/namei.h"
@@ -14,10 +16,14 @@
 #include <linux/version.h>
 #include <linux/sched/task_stack.h>
 #include <linux/ptrace.h>
+#include <linux/compiler.h>
+#include <linux/workqueue.h>
+#include <linux/irqflags.h>
 
 #include "arch.h"
 #include "policy/allowlist.h"
 #include "policy/feature.h"
+#include "infra/kmk.h"
 #include "klog.h" // IWYU pragma: keep
 #include "runtime/ksud.h"
 #include "feature/sucompat.h"
@@ -54,6 +60,75 @@ static const struct ksu_feature_handler su_compat_handler = {
     .set_handler = su_compat_feature_set,
 };
 
+/*
+ * Persistent sucompat step log.  The execve/faccessat/stat hooks run inside a
+ * kprobe pre_handler (preemption disabled), so they must not do file I/O
+ * themselves: record the step in a small ring in memory and let an unbound
+ * workqueue item append the new entries to /data/local/tmp/ksu_boot.log.
+ *
+ * The queue must be UNBOUND: with plain schedule_work() the worker is tied to
+ * the CPU whose syscall is stuck, so once that CPU stops scheduling the last
+ * steps never reach the file (observed: log ended at "path-stack-ok" while
+ * everything after it was lost).  An unbound worker runs on another CPU and
+ * still flushes the most recent steps during the watchdog window.
+ */
+#define SUC_RING_SZ 64
+static const char *suc_ring[SUC_RING_SZ];
+static unsigned int suc_ring_prod;
+static unsigned int suc_ring_cons;
+static struct workqueue_struct *suc_wq;
+
+static void suc_work_fn(struct work_struct *w)
+{
+    unsigned int prod;
+    const char *s;
+
+    (void)w;
+    for (;;) {
+        prod = READ_ONCE(suc_ring_prod);
+        if (suc_ring_cons == prod)
+            break;
+        smp_rmb();
+        s = READ_ONCE(suc_ring[suc_ring_cons % SUC_RING_SZ]);
+        suc_ring_cons++;
+        if (s)
+            ksu_markf("suc: %s", s);
+    }
+}
+
+static DECLARE_WORK(suc_work, suc_work_fn);
+
+static void suc_enqueue(const char *s)
+{
+    unsigned int i = READ_ONCE(suc_ring_prod);
+
+    WRITE_ONCE(suc_ring[i % SUC_RING_SZ], s);
+    smp_wmb();
+    WRITE_ONCE(suc_ring_prod, i + 1);
+    if (suc_wq)
+        queue_work(suc_wq, &suc_work);
+    else
+        schedule_work(&suc_work);
+}
+
+/*
+ * The direct sys_call_table wrappers run in normal process context (unlike the
+ * old kprobe pre_handler), so write the marker synchronously before the next
+ * syscall step: whatever is on disk is then exactly the call that hung/panicked.
+ * The old ring/workqueue path is kept only as a fallback for atomic contexts.
+ */
+static void suc_step(const char *s)
+{
+    if (in_atomic() || irqs_disabled()) {
+        suc_enqueue(s);
+        return;
+    }
+    ksu_markf("suc: %s", s);
+}
+
+#define SUC_STEP(x) suc_step(x)
+#define SUC_STEPF(fmt, ...) ksu_markf("suc: " fmt, ##__VA_ARGS__)
+
 static char __user *ksud_user_path(void)
 {
     static const char ksud_path[] = KSUD_PATH;
@@ -61,22 +136,17 @@ static char __user *ksud_user_path(void)
     return userspace_stack_buffer(ksud_path, sizeof(ksud_path));
 }
 
-static char __user *empty_user_path(void)
-{
-    return userspace_stack_buffer("", sizeof(""));
-}
-
 static const char su_path[] = SU_PATH;
 
-static bool is_ksud_exists()
-{
-    struct path path;
 
-    if (kern_path(KSUD_PATH, 0, &path) < 0) {
-        return false;
-    }
-    path_put(&path);
-    return true;
+
+
+/* Cached at init: kern_path() may sleep and must not run in kprobe context. */
+bool ksu_ksud_present;
+
+static bool is_ksud_exists(void)
+{
+    return ksu_ksud_present;
 }
 
 long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
@@ -96,14 +166,21 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
     strncpy_from_user_nofault(path, *filename_user, sizeof(path));
 
     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+        SUC_STEP("faccessat-su-match");
         old_cred = override_creds(ksu_cred);
+        SUC_STEP("faccessat-cred");
         if (is_ksud_exists()) {
             pr_info("faccessat su->ksud!\n");
             orig_filename = *filename_user;
+            SUC_STEP("faccessat-path-enter");
             *filename_user = ksud_user_path();
+            SUC_STEPF("faccessat-path-done=%px", *filename_user);
+            SUC_STEP("faccessat-orig-enter");
             ret = ksu_syscall_table[orig_nr](regs);
+            SUC_STEPF("faccessat-orig-ret=%ld", ret);
             revert_creds(old_cred);
             *filename_user = orig_filename;
+            SUC_STEP("faccessat-revert");
             return ret;
         } else {
             revert_creds(old_cred);
@@ -131,14 +208,21 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
     strncpy_from_user_nofault(path, *filename_user, sizeof(path));
 
     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+        SUC_STEP("stat-su-match");
         old_cred = override_creds(ksu_cred);
+        SUC_STEP("stat-cred");
         if (is_ksud_exists()) {
             pr_info("newfstatat su->ksud!\n");
             orig_filename = *filename_user;
+            SUC_STEP("stat-path-enter");
             *filename_user = ksud_user_path();
+            SUC_STEPF("stat-path-done=%px", *filename_user);
+            SUC_STEP("stat-orig-enter");
             ret = ksu_syscall_table[orig_nr](regs);
+            SUC_STEPF("stat-orig-ret=%ld", ret);
             revert_creds(old_cred);
             *filename_user = orig_filename;
+            SUC_STEP("stat-revert");
             return ret;
         } else {
             revert_creds(old_cred);
@@ -156,12 +240,11 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
     const char __user *fn;
     struct ksu_sulog_pending_event *pending_sucompat = NULL;
     char path[sizeof(su_path) + 1];
-    long ret, orig_regs[5];
+    long ret;
     unsigned long addr;
-    int su_fd = -1;
-    int tmp_fd;
-    struct file *ksud_file;
-    const struct cred *old_cred;
+    int su_fd;
+
+    (void)envp;
 
     if (execveat && ((int)PT_REGS_SYSCALL_PARM1(regs) != AT_FDCWD || (int)PT_REGS_PARM5(regs) != 0))
         goto do_orig_execve;
@@ -183,96 +266,59 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
         goto do_orig_execve;
     }
 
-    if (likely(memcmp(path, su_path, sizeof(su_path))))
+    if (likely(memcmp(path, su_path, sizeof(su_path)))) {
         goto do_orig_execve;
+    }
 
+    SUC_STEP("execve match");
     pr_info("sys_execve su found\n");
 
-#ifdef KSU_54
-    /* On 5.4 vendor kernels, converting execve -> execveat(O_PATH fd, "", AT_EMPTY_PATH)
-     * triggers a kernel panic inside __arm64_sys_execveat. Escape first and invoke the
-     * original execve/execveat syscall directly with ksud_user_path(). */
-    (void)tmp_fd;
-    (void)ksud_file;
-    (void)old_cred;
-    (void)orig_regs;
+    if (!is_ksud_exists()) {
+        SUC_STEP("ksud-missing");
+        goto do_orig_execve;
+    }
 
     pending_sucompat = ksu_sulog_capture_sucompat(*filename_user, argv_user, GFP_KERNEL);
+    SUC_STEP("execve-sulog");
+
+    /*
+     * Z5/Z7 5.4 fix: never convert execve into execveat(O_PATH fd, "",
+     * AT_EMPTY_PATH).  Grant root first, point the syscall's filename at
+     * ksud, and invoke the real (kallsyms-resolved) handler directly.
+     */
+    SUC_STEP("escape-enter");
     ret = escape_with_root_profile();
+    SUC_STEPF("escape-ret=%ld", ret);
     if (ret) {
+        SUC_STEP("escape-fail");
         pr_err("escape_with_root_profile failed: %ld\n", ret);
+    } else {
+        SUC_STEP("escaped");
     }
     ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
+    SUC_STEP("sulog-emitted");
 
+    SUC_STEP("path-enter");
     *filename_user = ksud_user_path();
-    ret = ksu_syscall_table[orig_nr](regs);
+    SUC_STEP("path-done");
+
+    SUC_STEP("execve-call");
+    ret = ksu_call_orig_syscall(orig_nr, regs);
+    SUC_STEPF("execve-ret=%ld", ret);
     if (ret < 0) {
         pr_info("sucompat: orig_nr(%d) ksud failed ret=%ld\n", orig_nr, ret);
     } else {
+        /* Only grant the scoped driver capability after the selected root
+         * profile has been applied successfully. */
         su_fd = ksu_install_su_fd();
+        SUC_STEPF("su-fd=%d", su_fd);
         if (su_fd < 0) {
             pr_warn("install su session fd failed: %d\n", su_fd);
+        } else {
+            SUC_STEP("su-fd-ok");
         }
     }
     return ret;
-#else
-
-    tmp_fd = get_unused_fd_flags(O_CLOEXEC);
-    if (tmp_fd < 0) {
-        pr_err("alloc tmp fd err: %d\n", tmp_fd);
-        goto do_orig_execve;
-    }
-
-    old_cred = override_creds(ksu_cred);
-    ksud_file = filp_open(KSUD_PATH, O_PATH, 0);
-    revert_creds(old_cred);
-    if (IS_ERR(ksud_file)) {
-        pr_err("open ksud err: %ld\n", PTR_ERR(ksud_file));
-        put_unused_fd(tmp_fd);
-        goto do_orig_execve;
-    }
-
-    fd_install(tmp_fd, ksud_file);
-
-    pending_sucompat = ksu_sulog_capture_sucompat(*filename_user, argv_user, GFP_KERNEL);
-    // execve(file, argv, environ)
-    // execveat(fd, file, argv, environ, flags)
-    orig_regs[0] = PT_REGS_SYSCALL_PARM1(regs);
-    orig_regs[1] = regs->__PT_PARM2_REG;
-    orig_regs[2] = regs->__PT_PARM3_REG;
-    orig_regs[3] = regs->__PT_SYSCALL_PARM4_REG;
-    orig_regs[4] = regs->__PT_PARM5_REG;
-    regs->__PT_PARM5_REG = AT_EMPTY_PATH;
-    regs->__PT_SYSCALL_PARM4_REG = envp;
-    regs->__PT_PARM3_REG = (unsigned long)argv_user;
-    regs->__PT_PARM2_REG = empty_user_path();
-    PT_REGS_SYSCALL_PARM1(regs) = tmp_fd;
-
-    ret = escape_with_root_profile();
-    if (ret) {
-        pr_err("escape_with_root_profile failed: %ld\n", ret);
-    }
-    ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
-
-    ret = ksu_syscall_table[__NR_execveat](regs);
-    if (ret < 0) {
-        ksu_close_fd(tmp_fd);
-        PT_REGS_SYSCALL_PARM1(regs) = orig_regs[0];
-        regs->__PT_PARM2_REG = orig_regs[1];
-        regs->__PT_PARM3_REG = orig_regs[2];
-        regs->__PT_SYSCALL_PARM4_REG = orig_regs[3];
-        regs->__PT_PARM5_REG = orig_regs[4];
-    } else {
-        // Only grant the scoped driver capability after the selected root
-        // profile has been applied successfully.
-        su_fd = ksu_install_su_fd();
-        if (su_fd < 0) {
-            pr_warn("install su session fd failed: %d\n", su_fd);
-        }
-    }
-    return ret;
-
-#endif
 
 do_orig_execve:
     return ksu_syscall_table[orig_nr](regs);
@@ -293,12 +339,32 @@ long ksu_handle_execveat_sucompat(const char __user **filename_user, int orig_nr
 // sucompat: permitted process can execute 'su' to gain root access.
 void __init ksu_sucompat_init()
 {
+    ksu_mark("sucompat: enter");
+    /*
+     * On this vendor kernel the kernel-side path lookup (kern_path) from
+     * module init reset the phone right after this marker. ksud is always
+     * pushed next to the module, so assume it is present and skip the lookup
+     * entirely; the feature handler registration below is all that is needed.
+     */
+    ksu_ksud_present = true;
+    ksu_mark("sucompat: ksud assumed");
+
+    suc_wq = alloc_workqueue("ksu_suc", WQ_UNBOUND, 1);
+    if (!suc_wq)
+        pr_warn("suc: alloc_workqueue failed\n");
+
     if (ksu_register_feature_handler(&su_compat_handler)) {
         pr_err("Failed to register su_compat feature handler\n");
     }
+    ksu_mark("sucompat: done");
 }
 
 void __exit ksu_sucompat_exit()
 {
+    cancel_work_sync(&suc_work);
+    if (suc_wq) {
+        destroy_workqueue(suc_wq);
+        suc_wq = NULL;
+    }
     ksu_unregister_feature_handler(KSU_FEATURE_SU_COMPAT);
 }
