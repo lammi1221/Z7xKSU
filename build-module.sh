@@ -59,6 +59,8 @@ fi
 sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 281/' Makefile
 grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
 
+mkdir -p "$OUT"
+
 # 优先用真机 /proc/config.gz（user 版内核，无 lockdep），
 # 否则退回 vivo 的 debug defconfig（会多出 LOCKDEP 等，符号与真机对不上）
 if [ -f "$ROOT/z7x.config" ]; then
