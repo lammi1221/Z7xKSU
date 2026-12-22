@@ -48,7 +48,11 @@ if [ -f "$KH" ]; then
   tar -xJf "$KH" -C "$KH_TMP"
   cp -a "$KH_TMP/include/." "$KERNEL_DIR/include/"
   cp -a "$KH_TMP/arch/arm64/include/." "$KERNEL_DIR/arch/arm64/include/"
+  # O= 构建要求源码树干净；这两处由 objtree 重新生成，不能留在源码树里
+  rm -rf "$KERNEL_DIR/include/config" "$KERNEL_DIR/arch/arm64/include/generated"
   rm -rf "$KH_TMP"
+  # 保留 include/generated/autoconf.h（真机 config，含 5.4.210 Kconfig 不认识的
+  # CONFIG_RSC_* / CONFIG_FCACHE_CTRL 等），源码 include 优先于 objtree include
   echo "-- kheaders overlay done"
 else
   echo "!! 缺少 $KH，无法用 5.4.281 真机头编译，停止"
