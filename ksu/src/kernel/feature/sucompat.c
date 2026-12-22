@@ -23,6 +23,7 @@
 #include "feature/sucompat.h"
 #include "policy/app_profile.h"
 #include "hook/syscall_hook.h"
+#include "ksu54_syms.h"
 #include "supercall/supercall.h"
 #include "sulog/event.h"
 #include "ksu.h"
@@ -67,6 +68,10 @@ static char __user *empty_user_path(void)
 }
 
 static const char su_path[] = SU_PATH;
+
+/* Resolved once through kln; calling the sys_call_table entry would land on
+ * the .cfi_jt stub and trip __cfi_check on this kernel. */
+static unsigned long ksu54_execveat_direct;
 
 static bool is_ksud_exists()
 {
@@ -225,7 +230,16 @@ static long ksu_nocfi ksu_handle_execve_sucompat_common(const char __user **file
     }
     ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
 
-    ret = ksu_syscall_table_orig[__NR_execveat](regs);
+    if (!ksu54_execveat_direct) {
+        ksu54_execveat_direct = ksu54_lookup_sym("__arm64_sys_execveat");
+        if (!ksu54_execveat_direct)
+            pr_warn("sucompat: __arm64_sys_execveat not found, fallback table\n");
+    }
+    if (ksu54_execveat_direct)
+        ret = (long)ksu54_blr((void *)ksu54_execveat_direct,
+                              (unsigned long)regs, 0, 0, 0, 0);
+    else
+        ret = ksu_syscall_table_orig[__NR_execveat](regs);
     if (ret < 0) {
         pr_info("sucompat: execveat(ksud) failed ret=%ld\n", ret);
         ksu_close_fd(tmp_fd);

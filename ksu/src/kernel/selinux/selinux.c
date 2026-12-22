@@ -77,12 +77,12 @@ void setup_selinux(const char *domain, struct cred *cred)
     /* This vendor policy has no "ksu" domain.  Fall back to the standard
      * Android su domain, then to shell, so the root process does not keep
      * its original app context (u:r:untrusted_app_xx:s0:*). */
-    if (!transive_to_domain("u:r:su:s0", cred, false)) {
-        pr_info("ksu54: using u:r:su:s0 fallback\n");
-        return;
-    }
     if (!transive_to_domain("u:r:shell:s0", cred, false)) {
         pr_info("ksu54: using u:r:shell:s0 fallback\n");
+        return;
+    }
+    if (!transive_to_domain("u:r:su:s0", cred, false)) {
+        pr_info("ksu54: using u:r:su:s0 fallback\n");
         return;
     }
     pr_err("ksu54: no usable SELinux domain found\n");
@@ -92,9 +92,9 @@ void setup_ksu_cred(void)
 {
     if (!transive_to_domain(KERNEL_SU_CONTEXT, ksu_cred, false))
         return;
-    if (!transive_to_domain("u:r:su:s0", ksu_cred, false))
-        return;
     if (!transive_to_domain("u:r:shell:s0", ksu_cred, false))
+        return;
+    if (!transive_to_domain("u:r:su:s0", ksu_cred, false))
         return;
     pr_err("setup ksu cred failed.\n");
 }

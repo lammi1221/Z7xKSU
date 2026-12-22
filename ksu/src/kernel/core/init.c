@@ -86,6 +86,9 @@ struct cred *ksu_cred;
 static int ksu54_permissive;
 module_param_named(permissive, ksu54_permissive, int, 0);
 MODULE_PARM_DESC(permissive, "1 = keep SELinux mode unchanged (default 0 = enforce)");
+static bool ksu54_skiprules;
+module_param_named(skiprules, ksu54_skiprules, bool, 0);
+MODULE_PARM_DESC(skiprules, "1 = skip selinux policy injection (debug)");
 #endif
 bool ksu_late_loaded;
 
@@ -178,7 +181,11 @@ int __init kernelsu_init(void)
     if (ksu_late_loaded) {
         pr_info("late load mode, skipping kprobe hooks\n");
 
-        apply_kernelsu_rules();
+        if (ksu54_skiprules) {
+            pr_info("ksu54: skiprules=1, skipping policy injection\n");
+        } else {
+            apply_kernelsu_rules();
+        }
         cache_sid();
         setup_ksu_cred();
 
