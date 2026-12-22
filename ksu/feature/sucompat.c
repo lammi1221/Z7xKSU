@@ -18,6 +18,7 @@
 #include <linux/ptrace.h>
 #include <linux/compiler.h>
 #include <linux/workqueue.h>
+#include <linux/irqflags.h>
 
 #include "arch.h"
 #include "policy/allowlist.h"
@@ -103,17 +104,36 @@ static void suc_work_fn(struct work_struct *w)
 
 static DECLARE_WORK(suc_work, suc_work_fn);
 
-#define SUC_STEP(x)                                                                                                    \
-    do {                                                                                                               \
-        unsigned int __i = READ_ONCE(suc_ring_prod);                                                                   \
-        WRITE_ONCE(suc_ring[__i % SUC_RING_SZ], (x));                                                                  \
-        smp_wmb();                                                                                                     \
-        WRITE_ONCE(suc_ring_prod, __i + 1);                                                                            \
-        if (suc_wq)                                                                                                    \
-            queue_work(suc_wq, &suc_work);                                                                             \
-        else                                                                                                           \
-            schedule_work(&suc_work);                                                                                  \
-    } while (0)
+static void suc_enqueue(const char *s)
+{
+    unsigned int i = READ_ONCE(suc_ring_prod);
+
+    WRITE_ONCE(suc_ring[i % SUC_RING_SZ], s);
+    smp_wmb();
+    WRITE_ONCE(suc_ring_prod, i + 1);
+    if (suc_wq)
+        queue_work(suc_wq, &suc_work);
+    else
+        schedule_work(&suc_work);
+}
+
+/*
+ * The direct sys_call_table wrappers run in normal process context (unlike the
+ * old kprobe pre_handler), so write the marker synchronously before the next
+ * syscall step: whatever is on disk is then exactly the call that hung/panicked.
+ * The old ring/workqueue path is kept only as a fallback for atomic contexts.
+ */
+static void suc_step(const char *s)
+{
+    if (in_atomic() || irqs_disabled()) {
+        suc_enqueue(s);
+        return;
+    }
+    ksu_markf("suc: %s", s);
+}
+
+#define SUC_STEP(x) suc_step(x)
+#define SUC_STEPF(fmt, ...) ksu_markf("suc: " fmt, ##__VA_ARGS__)
 
 /* Rewrite the "su" path to the target without allocating a user buffer:
  * when the lengths match we overwrite the caller's own string in place (that
@@ -189,13 +209,19 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
         SUC_STEP("faccessat-su-match");
         old_cred = override_creds(ksu_cred);
+        SUC_STEP("faccessat-cred");
         if (is_ksud_exists()) {
             pr_info("faccessat su->ksud!\n");
             orig_filename = *filename_user;
+            SUC_STEP("faccessat-path-enter");
             ksu_set_new_path(regs, filename_user, path, ksu_su_exec);
+            SUC_STEPF("faccessat-path-done=%px", *filename_user);
+            SUC_STEP("faccessat-orig-enter");
             ret = ksu_syscall_table[orig_nr](regs);
+            SUC_STEPF("faccessat-orig-ret=%ld", ret);
             revert_creds(old_cred);
             *filename_user = orig_filename;
+            SUC_STEP("faccessat-revert");
             return ret;
         } else {
             revert_creds(old_cred);
@@ -225,13 +251,19 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
         SUC_STEP("stat-su-match");
         old_cred = override_creds(ksu_cred);
+        SUC_STEP("stat-cred");
         if (is_ksud_exists()) {
             pr_info("newfstatat su->ksud!\n");
             orig_filename = *filename_user;
+            SUC_STEP("stat-path-enter");
             ksu_set_new_path(regs, filename_user, path, ksu_su_exec);
+            SUC_STEPF("stat-path-done=%px", *filename_user);
+            SUC_STEP("stat-orig-enter");
             ret = ksu_syscall_table[orig_nr](regs);
+            SUC_STEPF("stat-orig-ret=%ld", ret);
             revert_creds(old_cred);
             *filename_user = orig_filename;
+            SUC_STEP("stat-revert");
             return ret;
         } else {
             revert_creds(old_cred);
@@ -288,13 +320,16 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
     }
 
     pending_sucompat = ksu_sulog_capture_sucompat(*filename_user, argv_user, GFP_KERNEL);
+    SUC_STEP("execve-sulog");
 
     /*
      * Z5/Z7 5.4 fix: never convert execve into execveat(O_PATH fd, "",
      * AT_EMPTY_PATH).  Grant root first, point the syscall's filename at
      * ksud, and invoke the real (kallsyms-resolved) handler directly.
      */
+    SUC_STEP("escape-enter");
     ret = escape_with_root_profile();
+    SUC_STEPF("escape-ret=%ld", ret);
     if (ret) {
         SUC_STEP("escape-fail");
         pr_err("escape_with_root_profile failed: %ld\n", ret);
@@ -302,6 +337,7 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
         SUC_STEP("escaped");
     }
     ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
+    SUC_STEP("sulog-emitted");
 
     SUC_STEP("path-enter");
     if (!ksu_set_new_path(regs, filename_user, path, ksu_su_exec))
@@ -310,12 +346,14 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
 
     SUC_STEP("execve-call");
     ret = ksu_call_orig_syscall(orig_nr, regs);
+    SUC_STEPF("execve-ret=%ld", ret);
     if (ret < 0) {
         pr_info("sucompat: orig_nr(%d) ksud failed ret=%ld\n", orig_nr, ret);
     } else {
         /* Only grant the scoped driver capability after the selected root
          * profile has been applied successfully. */
         su_fd = ksu_install_su_fd();
+        SUC_STEPF("su-fd=%d", su_fd);
         if (su_fd < 0) {
             pr_warn("install su session fd failed: %d\n", su_fd);
         } else {

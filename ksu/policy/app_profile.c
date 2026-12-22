@@ -18,6 +18,7 @@
 #include "policy/app_profile.h"
 #include "infra/kprobe_lookup.h"
 #include "klog.h" // IWYU pragma: keep
+#include "infra/kmk.h"
 #include "selinux/selinux.h"
 #include "infra/su_mount_ns.h"
 #include "hook/tp_marker.h"
@@ -136,11 +137,14 @@ int escape_with_root_profile(void)
     struct root_profile *profile = NULL;
     struct user_struct *new_user;
 
+    ksu_mark("esc: enter");
     cred = prepare_creds();
     if (!cred) {
         pr_warn("prepare_creds failed!\n");
+        ksu_mark("esc: prepare-fail");
         return -ENOMEM;
     }
+    ksu_mark("esc: prepare-ok");
 
     if (cred->euid.val == 0) {
         pr_warn("Already root, don't escape!\n");
@@ -206,9 +210,12 @@ int escape_with_root_profile(void)
     setup_groups(profile, cred);
     setup_selinux(profile->selinux_domain, cred);
 
+    ksu_mark("esc: pre-commit");
     commit_creds(cred);
+    ksu_mark("esc: committed");
 
     disable_seccomp();
+    ksu_mark("esc: seccomp-off");
 
     if (profile->flags & FLAG_KSU_NO_NEW_PRIVS) {
         set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
@@ -219,7 +226,9 @@ int escape_with_root_profile(void)
     }
 
     setup_mount_ns(profile->namespaces);
+    ksu_mark("esc: mountns");
     ksu_put_root_profile(profile);
+    ksu_mark("esc: done");
     return 0;
 
 out_abort_creds:
