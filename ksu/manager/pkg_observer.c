@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "infra/kprobe_lookup.h"
+#include "infra/kmk.h"
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
@@ -125,32 +126,41 @@ static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark
 {
     struct fsnotify_mark *m;
 
+    ksu_mark("obs: mark alloc");
     m = kzalloc(sizeof(*m), GFP_KERNEL);
     if (!m)
         return -ENOMEM;
 
+    ksu_mark("obs: mark init");
     fsnotify_init_mark(m, g);
     m->mask = mask;
+    ksu_mark("obs: mark add");
 
     if (fsnotify_add_inode_mark(m, inode, 0)) {
+        ksu_mark("obs: mark add failed");
         fsnotify_put_mark(m);
         return -EINVAL;
     }
+    ksu_mark("obs: mark added");
     *out = m;
     return 0;
 }
 
 static int watch_one_dir(struct watch_dir *wd)
 {
+    ksu_markf("obs: watch %s", wd->path);
     int ret = kern_path(wd->path, LOOKUP_FOLLOW, &wd->kpath);
+    ksu_markf("obs: kern_path ret=%d", ret);
     if (ret) {
         pr_info("path not ready: %s (%d)\n", wd->path, ret);
         return ret;
     }
+    ksu_mark("obs: ihold");
     wd->inode = d_inode(wd->kpath.dentry);
     ihold(wd->inode);
 
     ret = add_mark_on_inode(wd->inode, wd->mask, &wd->mark);
+    ksu_markf("obs: add_mark ret=%d", ret);
     if (ret) {
         pr_err("Add mark failed for %s (%d)\n", wd->path, ret);
         path_put(&wd->kpath);
@@ -185,16 +195,20 @@ int ksu_observer_init(void)
 {
     int ret = 0;
 
+    ksu_mark("obs: enter");
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
     g = fsnotify_alloc_group(&ksu_ops, 0);
 #else
     g = fsnotify_alloc_group(&ksu_ops);
 #endif
+    ksu_mark("obs: group allocated");
     if (IS_ERR(g))
         return PTR_ERR(g);
 
     ret = watch_one_dir(&g_watch);
+    ksu_markf("obs: watch ret=%d", ret);
     pr_info("observer init done\n");
+    ksu_mark("obs: done");
     return 0;
 }
 
