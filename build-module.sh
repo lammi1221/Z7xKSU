@@ -70,6 +70,9 @@ mkdir -p "$OUT"
 if [ -f "$ROOT/z7x.config" ]; then
   echo "-- 使用真机 config"
   cp "$ROOT/z7x.config" "$OUT/.config"
+  # 5.4.281 的 uapi binder.h 里有 CONFIG_RSC_* 的 #ifdef，210 的
+  # headers_install.sh 泄漏检查会直接失败；模块编译不需要安装 uapi 头。
+  scripts/config --file "$OUT/.config" -d HEADERS_INSTALL
   make "${MAKE_ARGS[@]}" olddefconfig
 else
   echo "-- 使用 holi-qgki-debug_defconfig"
