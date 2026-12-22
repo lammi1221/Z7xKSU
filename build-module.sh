@@ -26,6 +26,11 @@ MAKE_ARGS=(
 
 echo "== [1/6] 生成配置（vivo 官方 defconfig）"
 cd "$KERNEL_DIR"
+
+# 源码包是 5.4.210，真机是 5.4.281：把 SUBLEVEL 改掉，vermagic 才能对上
+sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 281/' Makefile
+grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+
 make "${MAKE_ARGS[@]}" vendor/holi-qgki-debug_defconfig
 
 echo "== [2/6] 伪造 vermagic + 打开 CONFIG_KSU=m"
@@ -36,6 +41,10 @@ scripts/config --file "$OUT/.config" \
 grep -q '^CONFIG_KSU=' "$OUT/.config" || echo 'CONFIG_KSU=m' >> "$OUT/.config"
 
 make "${MAKE_ARGS[@]}" olddefconfig
+
+echo "-- 关键配置"
+grep -E '^CONFIG_(CFI_CLANG|CFI_CLANG_SHADOW|SHADOW_CALL_STACK|LTO_CLANG|THINLTO|MODVERSIONS|KALLSYMS_ALL|KPROBES|MODULE_SIG|ARCH_HOLI)=' "$OUT/.config" || true
+
 make "${MAKE_ARGS[@]}" modules_prepare -j"$(nproc)"
 
 echo "== [3/6] KERNELRELEASE = $(make O="$OUT" --no-print-directory -s kernelrelease)"
