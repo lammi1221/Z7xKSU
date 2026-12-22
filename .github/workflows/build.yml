@@ -89,5 +89,6 @@ jobs:
           name: kernelsu-ko
           path: |
             ksu/kernelsu.ko
+            tst.ko
             undef.txt
           if-no-files-found: warn

@@ -92,6 +92,19 @@ make -C "$KERNEL_DIR" \
   CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- \
   O="$OUT" M="$PWD" CONFIG_KSU=m modules -j"$(nproc)"
 
+
+echo "== [4b] 编译冒烟测试模块 testmod/tst.ko"
+make -C "$KERNEL_DIR" \
+  ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+  OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+  CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- \
+  O="$OUT" M="$ROOT/testmod" modules -j"$(nproc)"
+cp "$ROOT/testmod/tst.ko" "$ROOT/tst.ko"
+python3 "$ROOT/empty_versions.py" "$ROOT/tst.ko" || true
+llvm-strip --strip-debug "$ROOT/tst.ko" || true
+strings "$ROOT/tst.ko" | grep '^vermagic=' || true
+ls -l "$ROOT/tst.ko"
+
 echo "== [5/6] 清 __versions + strip"
 KO="$KSU_DIR/kernelsu.ko"
 [ -f "$KO" ] || { echo "没有产出 kernelsu.ko"; exit 4; }
