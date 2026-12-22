@@ -1,5 +1,5 @@
 out/
 toolchain/
-kernel/
+/kernel/
 *.o
 *.ko
