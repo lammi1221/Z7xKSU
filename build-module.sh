@@ -18,7 +18,7 @@ export LC_ALL=C
 
 MAKE_ARGS=(
   O="$OUT" ARCH=arm64
-  CROSS_COMPILE=aarch64-linux-gnu-
+  CROSS_COMPILE=aarch64-linux-android-
   CLANG_TRIPLE=aarch64-linux-gnu-
   CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
   OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
